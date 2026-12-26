@@ -1,0 +1,110 @@
+{
+  "manifest_version": 3,
+  "name": "TDM-RS Sniffer & Cloud Bridge",
+  "version": "0.4.0",
+  "description": "Take over browser downloads and detect HLS (.m3u8), DASH (.mpd), Instagram profile/post media, and Chinese cloud-drive direct links with full session headers for TDM-RS.",
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "permissions": [
+    "webRequest",
+    "cookies",
+    "nativeMessaging",
+    "storage",
+    "downloads",
+    "tabs",
+    "scripting",
+    "contextMenus"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "*://pan.baidu.com/*",
+        "*://yun.baidu.com/*",
+        "*://www.alipan.com/*",
+        "*://www.aliyundrive.com/*",
+        "*://pan.quark.cn/*",
+        "*://drive.uc.cn/*",
+        "*://*.123pan.com/*",
+        "*://*.123pan.cn/*",
+        "*://*.123684.com/*",
+        "*://*.123865.com/*",
+        "*://*.123952.com/*",
+        "*://*.123912.com/*",
+        "*://cloud.189.cn/*",
+        "*://yun.139.com/*",
+        "*://caiyun.139.com/*",
+        "*://pan.xunlei.com/*",
+        "*://www.guangyapan.com/*",
+        "*://guangyapan.com/*"
+      ],
+      "js": ["cloud_page_hook.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "*://pan.baidu.com/*",
+        "*://yun.baidu.com/*",
+        "*://www.alipan.com/*",
+        "*://www.aliyundrive.com/*",
+        "*://pan.quark.cn/*",
+        "*://drive.uc.cn/*",
+        "*://*.123pan.com/*",
+        "*://*.123pan.cn/*",
+        "*://*.123684.com/*",
+        "*://*.123865.com/*",
+        "*://*.123952.com/*",
+        "*://*.123912.com/*",
+        "*://cloud.189.cn/*",
+        "*://yun.139.com/*",
+        "*://caiyun.139.com/*",
+        "*://pan.xunlei.com/*",
+        "*://www.guangyapan.com/*",
+        "*://guangyapan.com/*"
+      ],
+      "js": ["cloud_drives.js"],
+      "run_at": "document_idle",
+      "world": "ISOLATED"
+    },
+    {
+      "matches": [
+        "*://www.instagram.com/*",
+        "*://instagram.com/*"
+      ],
+      "js": ["instagram_page_hook.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "*://www.instagram.com/*",
+        "*://instagram.com/*"
+      ],
+      "js": ["instagram.js"],
+      "run_at": "document_idle",
+      "world": "ISOLATED"
+    }
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "TDM-RS",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png"
+    }
+  }
+}

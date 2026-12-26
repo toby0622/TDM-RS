@@ -1,0 +1,28 @@
+# Rust / Cargo
+/target/
+/src-tauri/gen/
+**/*.rs.bk
+*.pdb
+
+# Frontend (Vite / React)
+/ui/node_modules/
+/ui/dist/
+
+# Local runtime data, logs, and test artifacts
+*.tdm.part
+*.redb
+/logs/
+/downloads/
+/tools/ffmpeg/
+
+# Formal verification (Lean 4 / Lake)
+/formal/.lake/
+
+# Local AI / editor agent tooling
+/.agents/
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

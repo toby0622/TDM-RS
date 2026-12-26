@@ -1,0 +1,60 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/tdm-core",
+    "crates/tdm-engine",
+    "crates/tdm-extractor",
+    "crates/tdm-nmh",
+    "src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license-file = "LICENSE"
+
+[workspace.dependencies]
+tdm-core = { path = "crates/tdm-core" }
+tdm-engine = { path = "crates/tdm-engine" }
+tdm-extractor = { path = "crates/tdm-extractor" }
+
+aes = "0.9.4"
+async-trait = "0.1.92"
+axum = "0.8.9"
+boa_engine = "0.22.0"
+bytes = "1.12.2"
+cbc = { version = "0.2.1", features = ["alloc"] }
+dirs = "7.0.0"
+futures-util = "0.3.34"
+hex = "0.4.3"
+librqbit = { version = "9.1.0", default-features = false, features = ["rust-tls"] }
+m3u8-rs = "6.0.1"
+md-5 = "0.11.0"
+quick-xml = "0.42.0"
+rand = "0.10.4"
+redb = "4.6.0"
+regex = "1.13.2"
+reqwest = { version = "0.13.5", features = ["stream", "json", "gzip", "cookies", "socks"] }
+rfd = "0.18.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.1"
+tempfile = "3.27.0"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["full"] }
+tokio-util = { version = "0.7.20", features = ["rt"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+url = { version = "2.5.8", features = ["serde"] }
+windows = "0.62.2"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev.package.redb]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 1

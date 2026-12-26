@@ -1,0 +1,5 @@
+[alias]
+check-all = "check --workspace --all-targets"
+test-core = "test -p tdm-core"
+test-engine = "test -p tdm-engine"
+test-extractor = "test -p tdm-extractor"

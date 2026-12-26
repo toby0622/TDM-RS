@@ -1,0 +1,5 @@
+name = "tdm_formal"
+defaultTargets = ["TdmFormal"]
+
+[[lean_lib]]
+name = "TdmFormal"

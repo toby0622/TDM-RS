@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TDM-RS</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <header class="header">
+    <div class="header-brand">
+      <h1>TDM-RS</h1>
+      <p id="host-status" class="status" role="status" aria-live="polite">正在檢查桌面端連線...</p>
+    </div>
+    <div class="header-actions">
+      <button id="open-dir-btn" class="btn-secondary" type="button" title="在檔案總管開啟下載資料夾">開啟資料夾</button>
+      <button id="send-page-btn" class="btn-secondary" type="button" title="送出目前頁面網址給解析器">解析此頁</button>
+      <button
+        id="settings-toggle-btn"
+        class="btn-secondary"
+        type="button"
+        aria-expanded="false"
+        aria-controls="settings-panel"
+        title="設定 RPC 配對金鑰與下載接管規則"
+      >設定</button>
+    </div>
+  </header>
+
+  <section id="settings-panel" class="settings-panel" hidden aria-label="連線與接管設定">
+    <div class="settings-section-title">RPC 配對與瀏覽器下載接管</div>
+
+    <div class="settings-grid">
+      <div class="field field-port">
+        <label for="rpc-port-input">RPC 埠號</label>
+        <input id="rpc-port-input" class="input" type="number" min="1024" max="65535" value="6800" />
+      </div>
+      <div class="field field-secret">
+        <label for="rpc-secret-input">RPC 安全金鑰</label>
+        <div class="secret-wrap">
+          <input
+            id="rpc-secret-input"
+            class="input"
+            type="password"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="於 TDM-RS 設定 → 擴充套件與安全複製"
+          />
+          <button
+            id="toggle-secret-btn"
+            class="btn-inline"
+            type="button"
+            aria-label="顯示或隱藏金鑰"
+          >顯示</button>
+        </div>
+      </div>
+    </div>
+
+    <label class="toggle-row" for="intercept-toggle">
+      <input id="intercept-toggle" type="checkbox" checked />
+      <span>自動接管瀏覽器大型檔案與 `.torrent` 下載</span>
+    </label>
+
+    <div class="settings-grid">
+      <div class="field field-size">
+        <label for="min-size-input">最小接管門檻 (MB)</label>
+        <input id="min-size-input" class="input" type="number" min="0" max="10240" step="0.5" value="1" />
+      </div>
+      <div class="field field-domains">
+        <label for="excluded-domains-input">排除網域（逗號分隔）</label>
+        <input
+          id="excluded-domains-input"
+          class="input"
+          type="text"
+          spellcheck="false"
+          placeholder="例如：localhost, intranet.local"
+        />
+      </div>
+    </div>
+
+    <div id="last-takeover-line" class="takeover-note" hidden></div>
+
+    <div class="settings-actions">
+      <span class="settings-hint">若 TDM-RS 未開啟，將自動退回瀏覽器原生下載</span>
+      <button id="save-settings-btn" class="btn-primary" type="button">儲存並測試</button>
+    </div>
+  </section>
+
+  <main>
+    <section id="ig-card" class="ig-card" hidden>
+      <div class="ig-top">
+        <div class="ig-title" id="ig-title">@username</div>
+        <span class="ig-badge" id="ig-count-badge" hidden></span>
+      </div>
+      <div class="ig-path" id="ig-path-line">儲存位置：讀取中...</div>
+
+      <div class="ig-filter-row" id="ig-filter-row">
+        <span class="ig-filter-label">內容範圍</span>
+        <div class="seg" role="group" aria-label="下載類型">
+          <button class="seg-btn active" type="button" data-filter="all" aria-pressed="true">全部貼文</button>
+          <button class="seg-btn" type="button" data-filter="image" aria-pressed="false">僅圖片</button>
+          <button class="seg-btn" type="button" data-filter="video" aria-pressed="false">僅影片</button>
+        </div>
+      </div>
+
+      <div class="ig-cta-row">
+        <button id="ig-dl-btn" class="btn-primary ig-dl-btn" type="button">一鍵下載全部貼文</button>
+        <button id="ig-stop-btn" class="btn-danger" type="button" hidden>停止</button>
+      </div>
+      <div id="ig-live-status" class="ig-live-status" role="status" aria-live="polite" hidden></div>
+    </section>
+
+    <div id="sniffer-section">
+      <div id="empty-state" class="empty">
+        尚未在此分頁嗅探到影音或大型下載串流。<br />
+        播放影片後重新打開此視窗，或點擊右上角「解析此頁」。
+      </div>
+      <ul id="stream-list" class="list"></ul>
+    </div>
+  </main>
+
+  <footer class="footer">
+    <button id="clear-btn" class="btn-ghost" type="button">清除嗅探紀錄</button>
+    <span id="feedback" class="feedback" role="status" aria-live="polite"></span>
+  </footer>
+
+  <script src="popup.js"></script>
+</body>
+</html>
