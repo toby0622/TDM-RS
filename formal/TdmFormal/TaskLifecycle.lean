@@ -198,4 +198,117 @@ theorem strict_validator_accepts_identical (v : String) :
     strictValidatorMatches (some v) (some v) = true := by
   simp [strictValidatorMatches]
 
+/-! ## 4. IPC Real-`TaskId` Correlation (`ipc_server.rs` + `main.rs`) -/
+
+/-- Models the desktop engine's active task registry with monotonically allocated IDs. -/
+structure EngineRegistry where
+  nextId : Nat
+  tasks : List TaskId
+  deriving Repr
+
+def RegistryInv (reg : EngineRegistry) : Prop :=
+  ∀ id ∈ reg.tasks, id < reg.nextId
+
+structure IpcRequestItem where
+  autoStart : Bool
+  directEligible : Bool
+  deriving Repr
+
+/-- Buggy original IPC: fabricated a throwaway `phantomId` outside the engine registry
+    before forwarding to `ipc_tx`. -/
+theorem buggy_ipc_phantom_id_counterexample :
+    let reg : EngineRegistry := { nextId := 1, tasks := [0] }
+    let phantomId : TaskId := 999
+    phantomId ∉ reg.tasks := by
+  decide
+
+/-- Fixed `oneshot`-correlated IPC handler mirroring `src-tauri/src/main.rs::handle_ipc_inbound`. -/
+def handleIpcBatch (reg : EngineRegistry) : List IpcRequestItem → EngineRegistry × List TaskId
+  | [] => (reg, [])
+  | item :: rest =>
+    if item.autoStart && item.directEligible then
+      let realId := reg.nextId
+      let reg1 : EngineRegistry := { nextId := reg.nextId + 1, tasks := realId :: reg.tasks }
+      let (regFinal, tailIds) := handleIpcBatch reg1 rest
+      (regFinal, realId :: tailIds)
+    else
+      handleIpcBatch reg rest
+
+theorem handleIpcBatch_preserves_inv (reg : EngineRegistry) (hinv : RegistryInv reg)
+    (items : List IpcRequestItem) :
+    let res := handleIpcBatch reg items
+    RegistryInv res.1 ∧
+    reg.nextId ≤ res.1.nextId ∧
+    (∀ id ∈ reg.tasks, id ∈ res.1.tasks) ∧
+    (∀ id ∈ res.2, id ∈ res.1.tasks ∧ reg.nextId ≤ id) := by
+  induction items generalizing reg with
+  | nil =>
+    refine ⟨hinv, Nat.le_refl _, fun _ h => h, fun _ h => by simp [handleIpcBatch] at h⟩
+  | cons item rest ih =>
+    unfold handleIpcBatch
+    dsimp only
+    split
+    · let reg1 : EngineRegistry := { nextId := reg.nextId + 1, tasks := reg.nextId :: reg.tasks }
+      have hinv1 : RegistryInv reg1 := by
+        intro k hk
+        simp only [reg1, List.mem_cons] at hk
+        change k < reg.nextId + 1
+        rcases hk with rfl | hold
+        · exact Nat.lt_succ_self reg.nextId
+        · exact Nat.lt_trans (hinv k hold) (Nat.lt_succ_self reg.nextId)
+      have hsub := ih reg1 hinv1
+      rcases hsub with ⟨hinvF, hleF, hpresF, hgenF⟩
+      refine ⟨hinvF, ?_, ?_, ?_⟩
+      · change reg.nextId ≤ (handleIpcBatch reg1 rest).1.nextId
+        have h1 : reg.nextId + 1 ≤ (handleIpcBatch reg1 rest).1.nextId := hleF
+        exact Nat.le_trans (Nat.le_succ reg.nextId) h1
+      · intro k hk
+        exact hpresF k (List.mem_cons_of_mem reg.nextId hk)
+      · intro k hk
+        simp only [List.mem_cons] at hk
+        rcases hk with rfl | htail
+        · exact ⟨hpresF reg.nextId (List.mem_cons_self ..), Nat.le_refl _⟩
+        · have ⟨hm, hge⟩ := hgenF k htail
+          have hge' : reg.nextId + 1 ≤ k := hge
+          exact ⟨hm, Nat.le_trans (Nat.le_succ reg.nextId) hge'⟩
+    · exact ih reg hinv
+
+/-- **IPC Genuine `TaskId` Correlation Theorem**: Every `TaskId` returned in
+    `NmhResponse::Accepted.task_ids` is guaranteed to exist in the desktop engine's real
+    task registry (zero phantom/fabricated IDs). -/
+theorem ipc_accepted_ids_genuine (reg : EngineRegistry) (hinv : RegistryInv reg)
+    (items : List IpcRequestItem) :
+    let (regFinal, acceptedIds) := handleIpcBatch reg items
+    ∀ id ∈ acceptedIds, id ∈ regFinal.tasks := by
+  have h := handleIpcBatch_preserves_inv reg hinv items
+  intro id hid
+  exact (h.2.2.2 id hid).1
+
+/-- Every `TaskId` returned in an `EnqueueBatch` response is pairwise distinct (no duplicates). -/
+theorem ipc_accepted_ids_nodup (reg : EngineRegistry) (hinv : RegistryInv reg)
+    (items : List IpcRequestItem) :
+    (handleIpcBatch reg items).2.Nodup := by
+  induction items generalizing reg with
+  | nil => simp [handleIpcBatch]
+  | cons item rest ih =>
+    unfold handleIpcBatch
+    dsimp only
+    split
+    · let reg1 : EngineRegistry := { nextId := reg.nextId + 1, tasks := reg.nextId :: reg.tasks }
+      have hinv1 : RegistryInv reg1 := by
+        intro k hk
+        simp only [reg1, List.mem_cons] at hk
+        change k < reg.nextId + 1
+        rcases hk with rfl | hold
+        · exact Nat.lt_succ_self reg.nextId
+        · exact Nat.lt_trans (hinv k hold) (Nat.lt_succ_self reg.nextId)
+      have hnd := ih reg1 hinv1
+      have hsub := handleIpcBatch_preserves_inv reg1 hinv1 rest
+      rw [List.nodup_cons]
+      refine ⟨?_, hnd⟩
+      intro hmem
+      have hge : reg.nextId + 1 ≤ reg.nextId := (hsub.2.2.2 reg.nextId hmem).2
+      exact Nat.not_succ_le_self reg.nextId hge
+    · exact ih reg hinv
+
 end TdmFormal.TaskLifecycle

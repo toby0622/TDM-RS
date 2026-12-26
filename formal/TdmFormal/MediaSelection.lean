@@ -196,4 +196,159 @@ theorem checkedRangeEnd_sound {offset length endIdx : Nat}
       omega
     · cases h
 
+/-! ## 5. Concurrent SplitDash Connection Budget, Monotonic Progress & 48+16 Heatmap (`manager.rs`) -/
+
+def clampNat (x lo hi : Nat) : Nat :=
+  min (max x lo) hi
+
+/-- Mirrors `crates/tdm-engine/src/manager.rs::split_dash_connections`. -/
+def splitDashConnections (maxConns : Nat) : Nat × Nat :=
+  let total := clampNat maxConns 1 64
+  if total = 1 then
+    (1, 1)
+  else
+    let audio := min (clampNat (total / 4) 1 8) (total - 1)
+    let video := total - audio
+    (video, audio)
+
+/-- **SplitDash Connection Budget Theorem**:
+    Both video and audio ALWAYS receive ≥ 1 connection, video receives ≥ audio, and for
+    any valid multi-connection setting `2 ≤ maxConns ≤ 64`, `video + audio = maxConns`
+    (zero wasted or over-allocated sockets). -/
+theorem splitDashConnections_sound (maxConns : Nat) :
+    let (v, a) := splitDashConnections maxConns
+    1 ≤ v ∧ 1 ≤ a ∧ a ≤ v ∧ (2 ≤ maxConns → maxConns ≤ 64 → v + a = maxConns) := by
+  unfold splitDashConnections clampNat
+  dsimp only
+  split <;> omega
+
+/-- Mirrors `CompositeDashSink::update` monotonic per-track aggregation. -/
+structure DashTrackState where
+  downloaded : Nat
+  total : Option Nat
+  deriving Repr
+
+def updateDashTrack (st : DashTrackState) (newDownloaded : Nat) (newTotal : Option Nat) :
+    DashTrackState :=
+  {
+    downloaded := max st.downloaded newDownloaded
+    total := match newTotal with | some t => some t | none => st.total
+  }
+
+def aggregateDashDownloaded (v a : DashTrackState) : Nat :=
+  v.downloaded + a.downloaded
+
+def aggregateDashTotal (v a : DashTrackState) : Option Nat :=
+  match v.total, a.total with
+  | some vt, some atot => some (max (vt + atot) (v.downloaded + a.downloaded))
+  | _, _ => none
+
+/-- **SplitDash Monotonic Progress Theorem (Video Update)**:
+    Updating the video track NEVER decreases combined `downloaded_bytes`. -/
+theorem aggregateDash_monotone_video (v a : DashTrackState) (newD : Nat) (newT : Option Nat) :
+    aggregateDashDownloaded v a ≤ aggregateDashDownloaded (updateDashTrack v newD newT) a := by
+  unfold aggregateDashDownloaded updateDashTrack
+  dsimp only
+  omega
+
+/-- **SplitDash Monotonic Progress Theorem (Audio Update)**:
+    Updating the audio track NEVER decreases combined `downloaded_bytes`. -/
+theorem aggregateDash_monotone_audio (v a : DashTrackState) (newD : Nat) (newT : Option Nat) :
+    aggregateDashDownloaded v a ≤ aggregateDashDownloaded v (updateDashTrack a newD newT) := by
+  unfold aggregateDashDownloaded updateDashTrack
+  dsimp only
+  omega
+
+/-- Combined downloaded bytes never exceed the combined known total (`downloaded ≤ total`). -/
+theorem aggregateDash_bounded_by_total (v a : DashTrackState) (tot : Nat)
+    (htot : aggregateDashTotal v a = some tot) :
+    aggregateDashDownloaded v a ≤ tot := by
+  unfold aggregateDashTotal at htot
+  unfold aggregateDashDownloaded
+  cases hv : v.total <;> cases ha : a.total <;> simp [hv, ha] at htot
+  omega
+
+/-- Mirrors `merge_dash_heatmaps` (48 video cells + 16 audio cells = 64 cells). -/
+def downsampleCell (src : List Nat) (startIdx endIdx : Nat) : Nat :=
+  let slice := (src.drop startIdx).take (endIdx - startIdx)
+  if slice.any (· == 3) then 3
+  else if slice.any (· == 1) then 1
+  else if slice.all (· == 2) then 2
+  else 0
+
+def downsampleBuckets (src : List Nat) (outLen : Nat) : List Nat :=
+  if src.isEmpty || (outLen == 0) then
+    List.replicate outLen 0
+  else
+    let n := src.length
+    (List.range outLen).map fun i =>
+      let startIdx := (i * n) / outLen
+      let endIdx := min (max (((i + 1) * n) / outLen) (startIdx + 1)) n
+      downsampleCell src startIdx endIdx
+
+def mergeDashHeatmaps (video audio : List Nat) : List Nat :=
+  downsampleBuckets video 48 ++ downsampleBuckets audio 16
+
+theorem downsampleBuckets_length (src : List Nat) (outLen : Nat) :
+    (downsampleBuckets src outLen).length = outLen := by
+  unfold downsampleBuckets
+  split
+  · simp
+  · simp
+
+/-- **SplitDash 48+16 Heatmap Length Invariant**: The merged heatmap ALWAYS has exact length 64. -/
+theorem mergeDashHeatmaps_length (video audio : List Nat) :
+    (mergeDashHeatmaps video audio).length = 64 := by
+  unfold mergeDashHeatmaps
+  rw [List.length_append, downsampleBuckets_length, downsampleBuckets_length]
+
+private theorem downsampleCell_all_done {src : List Nat} {s e : Nat}
+    (hall : ∀ x ∈ src, x = 2) :
+    downsampleCell src s e = 2 := by
+  unfold downsampleCell
+  have hslice : ∀ x ∈ (src.drop s).take (e - s), x = 2 := by
+    intro x hx
+    exact hall x (List.mem_of_mem_drop (List.mem_of_mem_take hx))
+  have hno3 : ((src.drop s).take (e - s)).any (· == 3) = false := by
+    rw [List.any_eq_false]
+    intro x hx
+    rw [hslice x hx]
+    decide
+  have hno1 : ((src.drop s).take (e - s)).any (· == 1) = false := by
+    rw [List.any_eq_false]
+    intro x hx
+    rw [hslice x hx]
+    decide
+  have hall2 : ((src.drop s).take (e - s)).all (· == 2) = true := by
+    rw [List.all_eq_true]
+    intro x hx
+    rw [hslice x hx]
+    decide
+  simp [hno3, hno1, hall2]
+
+/-- **SplitDash Heatmap Completion Theorem**: When both non-empty video and audio heatmaps
+    are completely `Done` (`2`), every cell of `mergeDashHeatmaps` is `Done` (`2`). -/
+theorem mergeDashHeatmaps_all_done {video audio : List Nat}
+    (hvne : video ≠ []) (hane : audio ≠ [])
+    (hv : ∀ x ∈ video, x = 2) (ha : ∀ x ∈ audio, x = 2) :
+    ∀ x ∈ mergeDashHeatmaps video audio, x = 2 := by
+  have helper : ∀ (src : List Nat) (k : Nat), src ≠ [] → (k == 0) = false →
+      (∀ y ∈ src, y = 2) → ∀ x ∈ downsampleBuckets src k, x = 2 := by
+    intro src k hne hk hall x hx
+    have hempty : src.isEmpty = false := by
+      cases src with
+      | nil => exact absurd rfl hne
+      | cons _ _ => rfl
+    unfold downsampleBuckets at hx
+    simp only [hempty, hk, Bool.false_or, Bool.false_eq_true, ↓reduceIte, List.mem_map,
+      List.mem_range] at hx
+    rcases hx with ⟨i, _, rfl⟩
+    exact downsampleCell_all_done hall
+  intro x hx
+  unfold mergeDashHeatmaps at hx
+  rw [List.mem_append] at hx
+  rcases hx with hxv | hxa
+  · exact helper video 48 hvne rfl hv x hxv
+  · exact helper audio 16 hane rfl ha x hxa
+
 end TdmFormal.MediaSelection

@@ -11,7 +11,8 @@ use tdm_core::{
     AesKeyInfo, AesMethod, DownloadPlan, EngineError, MediaSource, MediaStream, MediaType, Muxer,
     ProgressSink, ProgressSnapshot, SegmentSpec, StreamProtocol, TaskConfig, TaskId, TaskStatus,
 };
-use tdm_engine::{DownloadEngine, suffixed_part_path};
+use tdm_engine::hls_runner::seg_staging_dir;
+use tdm_engine::{DownloadEngine, part_path_for, suffixed_part_path};
 use tokio::sync::Notify;
 use url::Url;
 
@@ -25,6 +26,7 @@ struct RecordingSink {
     error_msg: std::sync::Mutex<Option<String>>,
     latest_bytes: AtomicU64,
     saw_active_buckets: AtomicBool,
+    downloading_history: std::sync::Mutex<Vec<u64>>,
 }
 
 impl RecordingSink {
@@ -35,7 +37,12 @@ impl RecordingSink {
             error_msg: std::sync::Mutex::new(None),
             latest_bytes: AtomicU64::new(0),
             saw_active_buckets: AtomicBool::new(false),
+            downloading_history: std::sync::Mutex::new(Vec::new()),
         })
+    }
+
+    fn history(&self) -> Vec<u64> {
+        self.downloading_history.lock().unwrap().clone()
     }
 
     async fn wait_terminal(&self, timeout_secs: u64) -> TaskStatus {
@@ -56,6 +63,12 @@ impl ProgressSink for RecordingSink {
     fn on_progress(&self, snapshot: ProgressSnapshot) {
         self.latest_bytes
             .store(snapshot.downloaded_bytes, Ordering::Relaxed);
+        if snapshot.status == TaskStatus::Downloading {
+            self.downloading_history
+                .lock()
+                .unwrap()
+                .push(snapshot.downloaded_bytes);
+        }
         if snapshot.buckets.len() == 64 {
             self.saw_active_buckets.store(true, Ordering::Relaxed);
         }
@@ -351,6 +364,136 @@ async fn hls_aes128_segmented_stream_decrypts_and_assembles_cleanly() {
         .find(|t| t.id == id)
         .unwrap();
     assert_eq!(file_sha256(&rec.output_path), expected_hls_sha256(&cfg));
+    assert!(!seg_staging_dir(&part_path_for(&rec.output_path)).exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hls_aes128_pause_reopen_redb_and_resume_skips_completed_segments() {
+    let cfg = ChaosConfig {
+        hls_init_size: 2048,
+        hls_segment_count: 14,
+        hls_segment_size: 32 * 1024,
+        ..Default::default()
+    };
+    let server = ChaosServer::start(cfg.clone()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("hls_resume.redb");
+
+    let key_uri = Url::parse(&format!("{}/hls/key.bin", server.base_url)).unwrap();
+    let init_url = Url::parse(&format!("{}/hls/init.mp4", server.base_url)).unwrap();
+    let segments: Vec<SegmentSpec> = (0..cfg.hls_segment_count)
+        .map(|i| SegmentSpec {
+            index: i as u64,
+            url: Url::parse(&format!("{}/hls/seg/{i}", server.base_url)).unwrap(),
+            byte_range: None,
+            duration_secs: Some(4.0),
+            aes_key: Some(AesKeyInfo {
+                method: AesMethod::Aes128,
+                key_uri: key_uri.clone(),
+                iv: Some(cfg.hls_aes_iv),
+            }),
+        })
+        .collect();
+
+    let master_url = Url::parse(&server.hls_video_url()).unwrap();
+    let plan = DownloadPlan::SingleFile {
+        title: "HLS Resume Test".to_string(),
+        filename: "resumed_hls.mp4".to_string(),
+        stream: MediaStream {
+            id: "hls-resume".to_string(),
+            label: "1080p".to_string(),
+            url: master_url,
+            protocol: StreamProtocol::HlsM3u8,
+            media_type: MediaType::Muxed,
+            container: "mp4".to_string(),
+            resolution: Some((1920, 1080)),
+            fps: Some(30.0),
+            bitrate_bps: None,
+            codecs: None,
+            estimated_size: None,
+            headers: HashMap::new(),
+            source: MediaSource::Segmented {
+                init_segment: Some(SegmentSpec {
+                    index: 0,
+                    url: init_url,
+                    byte_range: None,
+                    duration_secs: None,
+                    aes_key: None,
+                }),
+                segments,
+                is_live: false,
+            },
+        },
+        config: TaskConfig {
+            output_dir: tmp.path().to_path_buf(),
+            max_connections: 2,
+            speed_limit_bps: Some(128 * 1024),
+            proxy: None,
+            retry_limit: 4,
+        },
+    };
+
+    let task_id;
+    let output_path;
+    {
+        let engine = DownloadEngine::new(&db_path, None).unwrap();
+        let sink = RecordingSink::new();
+        let (id, out) = engine.enqueue_with_path(plan, sink.clone()).await.unwrap();
+        task_id = id;
+        output_path = out;
+
+        // Wait until several segments have been atomically staged to disk.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while sink.latest_bytes.load(Ordering::Relaxed) < 96 * 1024 {
+            assert!(Instant::now() < deadline, "timed out waiting for HLS progress");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        engine.pause(&task_id).await.unwrap();
+        assert_eq!(sink.wait_terminal(8).await, TaskStatus::Paused);
+    }
+
+    let stage_dir = seg_staging_dir(&part_path_for(&output_path));
+    assert!(stage_dir.is_dir(), "HLS staging directory should persist across pause");
+    let staged_bins_before = std::fs::read_dir(&stage_dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("bin"))
+        .count();
+    assert!(
+        staged_bins_before >= 2,
+        "expected at least 2 staged .bin segments before resume, got {staged_bins_before}"
+    );
+    let reqs_before_resume = server.metrics().total_requests.load(Ordering::Relaxed);
+
+    // Reopen redb from scratch on a brand-new DownloadEngine instance and resume.
+    let engine2 = DownloadEngine::new(&db_path, None).unwrap();
+    let tasks = engine2.list_tasks().unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].status, TaskStatus::Paused);
+    assert!(
+        tasks[0].downloaded_bytes > 0,
+        "persisted HLS downloaded_bytes estimate should reflect staged .bin files"
+    );
+
+    let sink2 = RecordingSink::new();
+    engine2.resume(&task_id, sink2.clone()).await.unwrap();
+    assert_eq!(sink2.wait_terminal(20).await, TaskStatus::Completed);
+
+    let reqs_during_resume =
+        server.metrics().total_requests.load(Ordering::Relaxed) - reqs_before_resume;
+    let total_segs = cfg.hls_segment_count + 1; // init + media segments
+    // Resume should fetch only remaining unverified segments (+ 1 AES key fetch), never re-downloading staged segments.
+    assert!(
+        reqs_during_resume <= (total_segs - staged_bins_before + 1) as u64,
+        "resume re-downloaded already-staged segments: reqs_during_resume={reqs_during_resume}, total_segs={total_segs}, staged_before={staged_bins_before}"
+    );
+
+    assert_eq!(file_sha256(&output_path), expected_hls_sha256(&cfg));
+    assert!(
+        !stage_dir.exists(),
+        "staging directory must be deleted after final assembly"
+    );
 }
 
 struct MockConcatMuxer {
@@ -381,7 +524,7 @@ impl Muxer for MockConcatMuxer {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn split_dash_invokes_muxer_and_cleans_part_files() {
     let cfg = ChaosConfig {
-        total_size: 256 * 1024,
+        total_size: 512 * 1024,
         ..Default::default()
     };
     let server = ChaosServer::start(cfg.clone()).await;
@@ -420,7 +563,7 @@ async fn split_dash_invokes_muxer_and_cleans_part_files() {
         target_container: "mp4".to_string(),
         config: TaskConfig {
             output_dir: tmp.path().to_path_buf(),
-            max_connections: 4,
+            max_connections: 6,
             speed_limit_bps: None,
             proxy: None,
             retry_limit: 4,
@@ -431,6 +574,13 @@ async fn split_dash_invokes_muxer_and_cleans_part_files() {
     let id = engine.enqueue(plan, sink.clone()).await.unwrap();
     assert_eq!(sink.wait_terminal(15).await, TaskStatus::Completed);
     assert!(muxer.called.load(Ordering::SeqCst));
+    assert!(sink.saw_active_buckets.load(Ordering::Relaxed));
+
+    let history = sink.history();
+    assert!(
+        history.windows(2).all(|w| w[0] <= w[1]),
+        "SplitDash combined progress must be monotonically non-decreasing, got {history:?}"
+    );
 
     let rec = engine
         .list_tasks()
@@ -441,6 +591,8 @@ async fn split_dash_invokes_muxer_and_cleans_part_files() {
     assert_eq!(std::fs::metadata(&rec.output_path).unwrap().len(), cfg.total_size * 2);
     assert!(!suffixed_part_path(&rec.output_path, ".video.tdm.part").exists());
     assert!(!suffixed_part_path(&rec.output_path, ".audio.tdm.part").exists());
+    assert!(!seg_staging_dir(&suffixed_part_path(&rec.output_path, ".video.tdm.part")).exists());
+    assert!(!seg_staging_dir(&suffixed_part_path(&rec.output_path, ".audio.tdm.part")).exists());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

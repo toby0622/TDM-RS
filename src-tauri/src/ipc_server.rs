@@ -1,19 +1,105 @@
 use std::time::Duration;
 
-use tdm_core::{NmhRequest, NmhResponse, SniffedMediaItem, TaskId, WINDOWS_NAMED_PIPE_PATH};
+use tdm_core::{NmhRequest, NmhResponse, SniffedMediaItem, WINDOWS_NAMED_PIPE_PATH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 const MAX_PIPE_FRAME: usize = 16 * 1024 * 1024;
 const MAX_IPC_BATCH_ITEMS: usize = 1000;
-const PIPE_IO_TIMEOUT: Duration = Duration::from_secs(10);
+const PIPE_IO_TIMEOUT: Duration = Duration::from_secs(12);
+const IPC_REPLY_TIMEOUT: Duration = Duration::from_secs(8);
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum IpcInbound {
-    Sniffed {
+    EnqueueOne {
         item: SniffedMediaItem,
         auto_start: bool,
+        reply: oneshot::Sender<NmhResponse>,
     },
+    EnqueueBatch {
+        items: Vec<SniffedMediaItem>,
+        auto_start: bool,
+        reply: oneshot::Sender<NmhResponse>,
+    },
+}
+
+/// Correlates a validated Native Messaging request with the desktop engine via a `oneshot`
+/// reply channel so `NmhResponse::Accepted.task_ids` always contains genuine engine-created
+/// `TaskId`s (never fabricated throwaway UUIDs).
+pub async fn dispatch_nmh_request(
+    req: NmhRequest,
+    tx: &mpsc::UnboundedSender<IpcInbound>,
+) -> NmhResponse {
+    match req {
+        NmhRequest::Ping => NmhResponse::Pong {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+        },
+        NmhRequest::EnqueueUrl {
+            url,
+            headers,
+            suggested_filename,
+            page_title,
+            mime_type,
+            auto_start,
+        } => {
+            let item = SniffedMediaItem {
+                url,
+                headers,
+                suggested_filename,
+                page_title,
+                mime_type,
+                size_hint: None,
+                sub_dir: None,
+            };
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if tx
+                .send(IpcInbound::EnqueueOne {
+                    item,
+                    auto_start,
+                    reply: reply_tx,
+                })
+                .is_err()
+            {
+                return NmhResponse::Error {
+                    message: "TDM-RS IPC 佇列已關閉".to_string(),
+                };
+            }
+            await_ipc_reply(reply_rx).await
+        }
+        NmhRequest::EnqueueBatch { items, auto_start } => {
+            if items.len() > MAX_IPC_BATCH_ITEMS {
+                return NmhResponse::Error {
+                    message: format!("batch size exceeds maximum of {MAX_IPC_BATCH_ITEMS} items"),
+                };
+            }
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if tx
+                .send(IpcInbound::EnqueueBatch {
+                    items,
+                    auto_start,
+                    reply: reply_tx,
+                })
+                .is_err()
+            {
+                return NmhResponse::Error {
+                    message: "TDM-RS IPC 佇列已關閉".to_string(),
+                };
+            }
+            await_ipc_reply(reply_rx).await
+        }
+    }
+}
+
+async fn await_ipc_reply(reply_rx: oneshot::Receiver<NmhResponse>) -> NmhResponse {
+    match tokio::time::timeout(IPC_REPLY_TIMEOUT, reply_rx).await {
+        Ok(Ok(resp)) => resp,
+        Ok(Err(_)) => NmhResponse::Error {
+            message: "TDM-RS 未回傳任務確認結果".to_string(),
+        },
+        Err(_) => NmhResponse::Error {
+            message: "TDM-RS 處理 IPC 請求逾時".to_string(),
+        },
+    }
 }
 
 /// Starts the Windows Named Pipe server (`\\.\pipe\tdm_fast_ipc`), spawning a fresh instance
@@ -152,50 +238,7 @@ async fn handle_pipe_client(
     }
 
     let response = match serde_json::from_slice::<NmhRequest>(&payload) {
-        Ok(NmhRequest::Ping) => NmhResponse::Pong {
-            version: env!("CARGO_PKG_VERSION").to_string(),
-        },
-        Ok(NmhRequest::EnqueueUrl {
-            url,
-            headers,
-            suggested_filename,
-            page_title,
-            mime_type,
-            auto_start,
-        }) => {
-            let item = SniffedMediaItem {
-                url,
-                headers,
-                suggested_filename,
-                page_title,
-                mime_type,
-                size_hint: None,
-                sub_dir: None,
-            };
-            let _ = tx.send(IpcInbound::Sniffed { item, auto_start });
-            NmhResponse::Accepted {
-                task_ids: vec![TaskId::new()],
-                message: "已送交 TDM-RS".to_string(),
-            }
-        }
-        Ok(NmhRequest::EnqueueBatch { items, auto_start }) => {
-            if items.len() > MAX_IPC_BATCH_ITEMS {
-                NmhResponse::Error {
-                    message: format!("batch size exceeds maximum of {MAX_IPC_BATCH_ITEMS} items"),
-                }
-            } else {
-                let count = items.len();
-                let mut ids = Vec::with_capacity(count);
-                for item in items {
-                    ids.push(TaskId::new());
-                    let _ = tx.send(IpcInbound::Sniffed { item, auto_start });
-                }
-                NmhResponse::Accepted {
-                    task_ids: ids,
-                    message: format!("已接收 {count} 個串流項目"),
-                }
-            }
-        }
+        Ok(req) => dispatch_nmh_request(req, &tx).await,
         Err(e) => NmhResponse::Error {
             message: format!("invalid request JSON: {e}"),
         },
@@ -207,5 +250,108 @@ async fn handle_pipe_client(
         let _ = stream.write_all(&resp_len.to_ne_bytes()).await;
         let _ = stream.write_all(&resp_bytes).await;
         let _ = stream.flush().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use tdm_core::TaskId;
+
+    #[tokio::test]
+    async fn dispatch_correlates_real_task_id_over_oneshot() {
+        let (tx, mut rx) = mpsc::unbounded_channel::<IpcInbound>();
+        let expected_id = TaskId("real-engine-id-42".to_string());
+        let expected_clone = expected_id.clone();
+
+        let consumer = tokio::spawn(async move {
+            let msg = rx.recv().await.expect("expected EnqueueOne");
+            match msg {
+                IpcInbound::EnqueueOne {
+                    item,
+                    auto_start,
+                    reply,
+                } => {
+                    assert_eq!(item.url, "https://example.com/archive.zip");
+                    assert!(auto_start);
+                    let _ = reply.send(NmhResponse::Accepted {
+                        task_ids: vec![expected_clone],
+                        message: "ok".to_string(),
+                    });
+                }
+                _ => panic!("unexpected variant"),
+            }
+        });
+
+        let resp = dispatch_nmh_request(
+            NmhRequest::EnqueueUrl {
+                url: "https://example.com/archive.zip".to_string(),
+                headers: HashMap::new(),
+                suggested_filename: Some("archive.zip".to_string()),
+                page_title: None,
+                mime_type: Some("application/zip".to_string()),
+                auto_start: true,
+            },
+            &tx,
+        )
+        .await;
+        consumer.await.unwrap();
+
+        match resp {
+            NmhResponse::Accepted { task_ids, .. } => {
+                assert_eq!(task_ids, vec![expected_id]);
+            }
+            other => panic!("expected Accepted, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_returns_error_when_receiver_drops_without_replying() {
+        let (tx, mut rx) = mpsc::unbounded_channel::<IpcInbound>();
+        let consumer = tokio::spawn(async move {
+            let _msg = rx.recv().await;
+            // Drop reply sender without replying.
+        });
+
+        let resp = dispatch_nmh_request(
+            NmhRequest::EnqueueBatch {
+                items: vec![],
+                auto_start: true,
+            },
+            &tx,
+        )
+        .await;
+        consumer.await.unwrap();
+
+        assert!(matches!(resp, NmhResponse::Error { .. }));
+    }
+
+    #[tokio::test]
+    async fn dispatch_rejects_oversized_batch_before_queuing() {
+        let (tx, mut rx) = mpsc::unbounded_channel::<IpcInbound>();
+        let items = (0..=MAX_IPC_BATCH_ITEMS)
+            .map(|i| SniffedMediaItem {
+                url: format!("https://example.com/{i}.bin"),
+                headers: HashMap::new(),
+                suggested_filename: None,
+                page_title: None,
+                mime_type: None,
+                size_hint: None,
+                sub_dir: None,
+            })
+            .collect();
+
+        let resp = dispatch_nmh_request(
+            NmhRequest::EnqueueBatch {
+                items,
+                auto_start: true,
+            },
+            &tx,
+        )
+        .await;
+
+        assert!(matches!(resp, NmhResponse::Error { .. }));
+        assert!(rx.try_recv().is_err());
     }
 }

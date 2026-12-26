@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 const MAX_CONCURRENT_ACTIVE_TASKS: usize = 8;
 
 use crate::direct_runner::{DirectTaskMeta, download_direct_to_part};
-use crate::hls_runner::{SegmentedTaskMeta, download_segmented_to_part};
+use crate::hls_runner::{SegmentedTaskMeta, download_segmented_to_part, seg_staging_dir};
 use crate::http_client::{build_http_client, to_header_map};
 use crate::muxer::FfmpegMuxer;
 use crate::persistence::PersistenceStore;
@@ -625,12 +625,51 @@ fn normalize_stale_tasks(store: &PersistenceStore) -> Result<(), EngineError> {
     Ok(())
 }
 
+fn sum_staged_seg_bytes(part_path: &Path) -> u64 {
+    let dir = seg_staging_dir(part_path);
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut sum = 0u64;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) == Some("bin")
+            && let Ok(meta) = entry.metadata()
+            && meta.is_file()
+        {
+            sum = sum.saturating_add(meta.len());
+        }
+    }
+    sum
+}
+
 fn refresh_downloaded_estimate(store: &PersistenceStore, rec: &mut TaskRecord) {
     let mut est_done = 0u64;
     let mut est_total = 0u64;
-    for suffix in ["single", "video", "audio"] {
+    let suffix_parts: [(&str, PathBuf); 3] = [
+        ("single", part_path_for(&rec.output_path)),
+        ("video", suffixed_part_path(&rec.output_path, ".video.tdm.part")),
+        ("audio", suffixed_part_path(&rec.output_path, ".audio.tdm.part")),
+    ];
+    for (suffix, p_path) in &suffix_parts {
         let key = format!("{}:{suffix}", rec.id.0);
-        if let Ok(Some((total_blocks, words))) = store.load_bitmap(&key) {
+        let is_segmented = store
+            .load_resume_validator(&key)
+            .ok()
+            .flatten()
+            .is_some_and(|v| v.starts_with("seg:"));
+        if is_segmented {
+            let staged_bytes = sum_staged_seg_bytes(p_path);
+            est_done = est_done.saturating_add(staged_bytes);
+            if let Ok(Some((total_segs, words))) = store.load_bitmap(&key) {
+                let done_segs: u64 = words.iter().map(|w| w.count_ones() as u64).sum();
+                if done_segs > 0 && staged_bytes > 0 {
+                    let track_est =
+                        (staged_bytes as u128 * total_segs as u128 / done_segs as u128) as u64;
+                    est_total = est_total.saturating_add(track_est);
+                }
+            }
+        } else if let Ok(Some((total_blocks, words))) = store.load_bitmap(&key) {
             let done_blocks: u64 = words.iter().map(|w| w.count_ones() as u64).sum();
             est_done = est_done.saturating_add(done_blocks.saturating_mul(BLOCK_SIZE));
             est_total = est_total.saturating_add((total_blocks as u64).saturating_mul(BLOCK_SIZE));
@@ -648,11 +687,220 @@ fn refresh_downloaded_estimate(store: &PersistenceStore, rec: &mut TaskRecord) {
 }
 
 fn cleanup_part_files(output_path: &Path) {
-    let _ = std::fs::remove_file(part_path_for(output_path));
-    let _ = std::fs::remove_file(suffixed_part_path(output_path, ".video.tdm.part"));
-    let _ = std::fs::remove_file(suffixed_part_path(output_path, ".audio.tdm.part"));
+    let single_part = part_path_for(output_path);
+    let video_part = suffixed_part_path(output_path, ".video.tdm.part");
+    let audio_part = suffixed_part_path(output_path, ".audio.tdm.part");
+    let _ = std::fs::remove_file(&single_part);
+    let _ = std::fs::remove_dir_all(seg_staging_dir(&single_part));
+    let _ = std::fs::remove_file(&video_part);
+    let _ = std::fs::remove_dir_all(seg_staging_dir(&video_part));
+    let _ = std::fs::remove_file(&audio_part);
+    let _ = std::fs::remove_dir_all(seg_staging_dir(&audio_part));
     let _ = std::fs::remove_file(suffixed_part_path(output_path, ".video.tdm.done"));
     let _ = std::fs::remove_file(suffixed_part_path(output_path, ".audio.tdm.done"));
+}
+
+/// Splits the user's connection budget between concurrent video and audio tracks
+/// (formally verified budget-preserving in `TdmFormal.MediaSelection`).
+pub(crate) fn split_dash_connections(max_connections: u16) -> (u16, u16) {
+    let total = max_connections.clamp(1, 64);
+    if total == 1 {
+        return (1, 1);
+    }
+    let audio = (total / 4).clamp(1, 8).min(total - 1);
+    let video = total - audio;
+    (video, audio)
+}
+
+#[derive(Clone)]
+struct TrackProgressState {
+    downloaded: u64,
+    total: Option<u64>,
+    speed_bps: u64,
+    active_workers: u16,
+    buckets: Vec<u8>,
+}
+
+impl TrackProgressState {
+    fn new(estimated_total: Option<u64>) -> Self {
+        Self {
+            downloaded: 0,
+            total: estimated_total,
+            speed_bps: 0,
+            active_workers: 0,
+            buckets: vec![BucketState::Pending as u8; 64],
+        }
+    }
+
+    fn completed(bytes: u64) -> Self {
+        Self {
+            downloaded: bytes,
+            total: Some(bytes),
+            speed_bps: 0,
+            active_workers: 0,
+            buckets: vec![BucketState::Done as u8; 64],
+        }
+    }
+}
+
+/// Downsamples a 64-cell track heatmap into `out_len` cells preserving Retrying > Active > Pending > Done priority.
+fn downsample_buckets(src: &[u8], out_len: usize) -> Vec<u8> {
+    let mut out = vec![BucketState::Pending as u8; out_len];
+    if src.is_empty() || out_len == 0 {
+        return out;
+    }
+    let n = src.len();
+    for (i, cell) in out.iter_mut().enumerate() {
+        let start = (i * n) / out_len;
+        let end = (((i + 1) * n) / out_len).max(start + 1).min(n);
+        let mut any_retrying = false;
+        let mut any_active = false;
+        let mut all_done = true;
+        for &raw in &src[start..end] {
+            match BucketState::from(raw) {
+                BucketState::Retrying => {
+                    any_retrying = true;
+                    all_done = false;
+                }
+                BucketState::Active => {
+                    any_active = true;
+                    all_done = false;
+                }
+                BucketState::Pending => {
+                    all_done = false;
+                }
+                BucketState::Done => {}
+            }
+        }
+        *cell = if any_retrying {
+            BucketState::Retrying as u8
+        } else if any_active {
+            BucketState::Active as u8
+        } else if all_done {
+            BucketState::Done as u8
+        } else {
+            BucketState::Pending as u8
+        };
+    }
+    out
+}
+
+/// Combines video (first 48 cells = 3 rows) and audio (last 16 cells = 1 row) into a unified 64-cell heatmap.
+pub(crate) fn merge_dash_heatmaps(video_buckets: &[u8], audio_buckets: &[u8]) -> Vec<u8> {
+    let mut combined = downsample_buckets(video_buckets, 48);
+    combined.extend(downsample_buckets(audio_buckets, 16));
+    combined
+}
+
+/// Aggregates concurrent video + audio `ProgressSnapshot`s into one monotonically non-decreasing stream.
+struct CompositeDashSink {
+    task_id: TaskId,
+    title: String,
+    filename: String,
+    output_path: PathBuf,
+    outer: Arc<dyn ProgressSink>,
+    tracks: std::sync::Mutex<[TrackProgressState; 2]>,
+}
+
+impl CompositeDashSink {
+    fn new(
+        task_id: TaskId,
+        title: String,
+        filename: String,
+        output_path: PathBuf,
+        video_init: TrackProgressState,
+        audio_init: TrackProgressState,
+        outer: Arc<dyn ProgressSink>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            task_id,
+            title,
+            filename,
+            output_path,
+            outer,
+            tracks: std::sync::Mutex::new([video_init, audio_init]),
+        })
+    }
+
+    fn update(&self, track_idx: usize, snap: ProgressSnapshot) {
+        let mut tracks = self.tracks.lock().unwrap();
+        let slot = &mut tracks[track_idx];
+        slot.downloaded = slot.downloaded.max(snap.downloaded_bytes);
+        if snap.total_bytes.is_some() {
+            slot.total = snap.total_bytes;
+        }
+        slot.speed_bps = snap.speed_bps;
+        slot.active_workers = snap.active_workers;
+        if snap.buckets.len() == 64 {
+            slot.buckets = snap.buckets;
+        }
+
+        let v = &tracks[0];
+        let a = &tracks[1];
+        let downloaded = v.downloaded.saturating_add(a.downloaded);
+        let total = match (v.total, a.total) {
+            (Some(vt), Some(at)) => Some(vt.saturating_add(at).max(downloaded)),
+            _ => None,
+        };
+        let speed = v.speed_bps.saturating_add(a.speed_bps);
+        let workers = v.active_workers.saturating_add(a.active_workers);
+        let eta_secs = total.and_then(|t| {
+            if speed > 0 {
+                Some(t.saturating_sub(downloaded) / speed)
+            } else {
+                None
+            }
+        });
+        let buckets = merge_dash_heatmaps(&v.buckets, &a.buckets);
+
+        // Emit while holding `tracks` so OS thread preemption can never reorder
+        // an older smaller snapshot behind a newer larger one.
+        self.outer.on_progress(ProgressSnapshot {
+            task_id: self.task_id.clone(),
+            title: self.title.clone(),
+            filename: self.filename.clone(),
+            status: TaskStatus::Downloading,
+            downloaded_bytes: downloaded,
+            total_bytes: total,
+            speed_bps: speed,
+            eta_secs,
+            active_workers: workers,
+            buckets,
+            output_path: Some(self.output_path.clone()),
+            error_message: None,
+        });
+    }
+
+    fn mark_track_done(&self, track_idx: usize, bytes: u64) {
+        self.update(
+            track_idx,
+            ProgressSnapshot {
+                task_id: self.task_id.clone(),
+                title: self.title.clone(),
+                filename: self.filename.clone(),
+                status: TaskStatus::Downloading,
+                downloaded_bytes: bytes,
+                total_bytes: Some(bytes),
+                speed_bps: 0,
+                eta_secs: None,
+                active_workers: 0,
+                buckets: vec![BucketState::Done as u8; 64],
+                output_path: Some(self.output_path.clone()),
+                error_message: None,
+            },
+        );
+    }
+}
+
+struct TrackProxySink {
+    track_idx: usize,
+    composite: Arc<CompositeDashSink>,
+}
+
+impl ProgressSink for TrackProxySink {
+    fn on_progress(&self, snapshot: ProgressSnapshot) {
+        self.composite.update(self.track_idx, snapshot);
+    }
 }
 
 async fn execute_plan(
@@ -709,47 +957,116 @@ async fn execute_plan(
             let video_key = format!("{}:video", record.id.0);
             let audio_key = format!("{}:audio", record.id.0);
 
-            let v_bytes = if video_done.is_file() && video_part.is_file() {
-                std::fs::metadata(&video_part)?.len()
+            let v_pre_done = if video_done.is_file() && video_part.is_file() {
+                std::fs::metadata(&video_part).ok().map(|m| m.len())
             } else {
-                let bytes = download_stream_to_part(
+                None
+            };
+            let a_pre_done = if audio_done.is_file() && audio_part.is_file() {
+                std::fs::metadata(&audio_part).ok().map(|m| m.len())
+            } else {
+                None
+            };
+
+            let v_init = match v_pre_done {
+                Some(len) => TrackProgressState::completed(len),
+                None => TrackProgressState::new(video.estimated_size),
+            };
+            let a_init = match a_pre_done {
+                Some(len) => TrackProgressState::completed(len),
+                None => TrackProgressState::new(audio.estimated_size),
+            };
+
+            let composite = CompositeDashSink::new(
+                record.id.clone(),
+                title.clone(),
+                filename.clone(),
+                record.output_path.clone(),
+                v_init,
+                a_init,
+                Arc::clone(sink),
+            );
+            let v_sink: Arc<dyn ProgressSink> = Arc::new(TrackProxySink {
+                track_idx: 0,
+                composite: Arc::clone(&composite),
+            });
+            let a_sink: Arc<dyn ProgressSink> = Arc::new(TrackProxySink {
+                track_idx: 1,
+                composite: Arc::clone(&composite),
+            });
+
+            let (v_conns, a_conns) = split_dash_connections(config.max_connections);
+            let mut v_cfg = config.clone();
+            v_cfg.max_connections = v_conns;
+            let mut a_cfg = config.clone();
+            a_cfg.max_connections = a_conns;
+
+            // Cancel sibling track immediately if either track fails or task cancels.
+            let pair_cancel = cancel.child_token();
+
+            let v_fut = async {
+                if let Some(len) = v_pre_done {
+                    return Ok::<u64, EngineError>(len);
+                }
+                let res = download_stream_to_part(
                     &record.id,
                     &video_key,
                     title,
                     filename,
                     video,
-                    config,
+                    &v_cfg,
                     &record.output_path,
                     &video_part,
                     store,
-                    sink,
-                    cancel,
+                    &v_sink,
+                    &pair_cancel,
                 )
-                .await?;
-                let _ = std::fs::write(&video_done, b"ok");
-                bytes
+                .await;
+                match res {
+                    Ok(bytes) => {
+                        let _ = std::fs::write(&video_done, b"ok");
+                        composite.mark_track_done(0, bytes);
+                        Ok(bytes)
+                    }
+                    Err(e) => {
+                        pair_cancel.cancel();
+                        Err(e)
+                    }
+                }
             };
 
-            let a_bytes = if audio_done.is_file() && audio_part.is_file() {
-                std::fs::metadata(&audio_part)?.len()
-            } else {
-                let bytes = download_stream_to_part(
+            let a_fut = async {
+                if let Some(len) = a_pre_done {
+                    return Ok::<u64, EngineError>(len);
+                }
+                let res = download_stream_to_part(
                     &record.id,
                     &audio_key,
                     title,
                     filename,
                     audio,
-                    config,
+                    &a_cfg,
                     &record.output_path,
                     &audio_part,
                     store,
-                    sink,
-                    cancel,
+                    &a_sink,
+                    &pair_cancel,
                 )
-                .await?;
-                let _ = std::fs::write(&audio_done, b"ok");
-                bytes
+                .await;
+                match res {
+                    Ok(bytes) => {
+                        let _ = std::fs::write(&audio_done, b"ok");
+                        composite.mark_track_done(1, bytes);
+                        Ok(bytes)
+                    }
+                    Err(e) => {
+                        pair_cancel.cancel();
+                        Err(e)
+                    }
+                }
             };
+
+            let (v_bytes, a_bytes) = tokio::try_join!(v_fut, a_fut)?;
 
             sink.on_progress(ProgressSnapshot {
                 task_id: record.id.clone(),
@@ -787,6 +1104,8 @@ async fn execute_plan(
             let _ = std::fs::remove_file(&audio_part);
             let _ = std::fs::remove_file(&video_done);
             let _ = std::fs::remove_file(&audio_done);
+            let _ = std::fs::remove_dir_all(seg_staging_dir(&video_part));
+            let _ = std::fs::remove_dir_all(seg_staging_dir(&audio_part));
 
             let final_size = std::fs::metadata(&record.output_path)
                 .map(|m| m.len())
@@ -853,11 +1172,13 @@ async fn download_stream_to_part(
                 config,
                 SegmentedTaskMeta {
                     task_id,
+                    bitmap_key,
                     title,
                     filename,
                     output_path,
                     part_path,
                 },
+                store,
                 sink,
                 cancel,
             )
@@ -871,4 +1192,45 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_dash_connections_preserves_budget_and_nonzero_tracks() {
+        assert_eq!(split_dash_connections(0), (1, 1));
+        assert_eq!(split_dash_connections(1), (1, 1));
+        for n in 2..=64u16 {
+            let (v, a) = split_dash_connections(n);
+            assert!(v >= 1 && a >= 1, "both tracks must get >=1 conn for n={n}");
+            assert!(v >= a, "video should get >= audio conns for n={n}");
+            assert_eq!(v + a, n, "budget must be preserved for n={n}");
+        }
+        let (v_cap, a_cap) = split_dash_connections(128);
+        assert_eq!(v_cap + a_cap, 64);
+    }
+
+    #[test]
+    fn merge_dash_heatmaps_preserves_length_priority_and_completion() {
+        assert_eq!(merge_dash_heatmaps(&[], &[]).len(), 64);
+
+        let all_done = vec![BucketState::Done as u8; 64];
+        let merged_done = merge_dash_heatmaps(&all_done, &all_done);
+        assert_eq!(merged_done.len(), 64);
+        assert!(merged_done.iter().all(|&b| b == BucketState::Done as u8));
+
+        let mut video = vec![BucketState::Done as u8; 64];
+        video[0] = BucketState::Retrying as u8;
+        let mut audio = vec![BucketState::Pending as u8; 64];
+        audio[0] = BucketState::Active as u8;
+
+        let merged = merge_dash_heatmaps(&video, &audio);
+        assert_eq!(merged.len(), 64);
+        assert_eq!(merged[0], BucketState::Retrying as u8);
+        assert_eq!(merged[47], BucketState::Done as u8);
+        assert_eq!(merged[48], BucketState::Active as u8);
+        assert_eq!(merged[63], BucketState::Pending as u8);
+    }
 }

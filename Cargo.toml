@@ -48,10 +48,22 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 url = { version = "2.5.8", features = ["serde"] }
 windows = "0.62.2"
 
+[profile.dev]
+opt-level = 1
+
 [profile.dev.package."*"]
 opt-level = 2
 
+[profile.dev.package.boa_engine]
+opt-level = 3
+
 [profile.dev.package.redb]
+opt-level = 3
+
+[profile.dev.package.aes]
+opt-level = 3
+
+[profile.dev.package.cbc]
 opt-level = 3
 
 [profile.release]

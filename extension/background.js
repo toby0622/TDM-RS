@@ -692,6 +692,13 @@ function sendViaNativeHost(payload) {
     chrome.runtime.sendNativeMessage(HOST_NAME, payload, (response) => {
       if (chrome.runtime.lastError) {
         resolve({ ok: false, error: chrome.runtime.lastError.message });
+      } else if (response?.type === "error") {
+        resolve({
+          ok: false,
+          response,
+          error: response.message || "TDM-RS rejected native message",
+          transport: "nmh",
+        });
       } else {
         resolve({ ok: true, response, transport: "nmh" });
       }

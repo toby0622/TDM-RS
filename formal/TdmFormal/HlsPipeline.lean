@@ -508,4 +508,70 @@ theorem fixed_hls_exact_order {s : FixedHlsState}
     have h0 := hcov x
     split at h0 <;> omega
 
+/-! ## 3. Resumable Atomic-Staging HLS Pipeline (`download_segmented_to_part`) -/
+
+/-- A segment is verified complete across crash/pause restarts ONLY when BOTH its `redb`
+    bitmap bit AND its atomically renamed on-disk `.bin` staging file are present. -/
+def verifiedDone (persisted onDisk : Nat → Bool) (idx : Nat) : Bool :=
+  persisted idx && onDisk idx
+
+/-- Worklist of missing/unverified segments built on startup or resume. -/
+def buildResumeTodo (totalSegs : Nat) (persisted onDisk : Nat → Bool) : List Nat :=
+  (List.range totalSegs).filter (fun idx => !(verifiedDone persisted onDisk idx))
+
+theorem mem_buildResumeTodo {totalSegs idx : Nat} {persisted onDisk : Nat → Bool} :
+    idx ∈ buildResumeTodo totalSegs persisted onDisk ↔
+      idx < totalSegs ∧ verifiedDone persisted onDisk idx = false := by
+  simp [buildResumeTodo, List.mem_filter, List.mem_range]
+
+/-- **Exact Resume Partition Theorem**: Every segment `idx < totalSegs` is either already
+    verified complete (skipped without redundant re-download) OR placed in `buildResumeTodo`,
+    and never both. -/
+theorem resume_partition_exact (totalSegs idx : Nat) (hlt : idx < totalSegs)
+    (persisted onDisk : Nat → Bool) :
+    (verifiedDone persisted onDisk idx = true ∧
+      idx ∉ buildResumeTodo totalSegs persisted onDisk) ∨
+    (verifiedDone persisted onDisk idx = false ∧
+      idx ∈ buildResumeTodo totalSegs persisted onDisk) := by
+  cases h : verifiedDone persisted onDisk idx with
+  | true =>
+    left
+    refine ⟨rfl, ?_⟩
+    rw [mem_buildResumeTodo]
+    intro ⟨_, hf⟩
+    simp [h] at hf
+  | false =>
+    right
+    exact ⟨rfl, mem_buildResumeTodo.mpr ⟨hlt, h⟩⟩
+
+/-- **Fail-Closed Disk Verification Theorem**: Even if `redb` recorded bit `idx` as done,
+    if the staged `.bin` file is missing from disk (e.g. OS crash before sync or deletion),
+    `idx` is ALWAYS scheduled for re-download. -/
+theorem resume_missing_disk_file_redownloaded (totalSegs idx : Nat) (hlt : idx < totalSegs)
+    (persisted onDisk : Nat → Bool) (hmissing : onDisk idx = false) :
+    idx ∈ buildResumeTodo totalSegs persisted onDisk := by
+  rw [mem_buildResumeTodo]
+  refine ⟨hlt, ?_⟩
+  simp [verifiedDone, hmissing]
+
+/-- **Resumable Ordered Assembly Completeness Theorem**:
+    If previously verified on-disk segments remain intact and workers atomically write every
+    segment in `buildResumeTodo`, then ALL segments `[0, ..., totalSegs - 1]` are present on
+    disk for lossless sequential concatenation. -/
+theorem resumable_assembly_complete (totalSegs : Nat)
+    (persisted onDisk onDisk' : Nat → Bool)
+    (hpreserve : ∀ j, onDisk j = true → onDisk' j = true)
+    (hworkers : ∀ j, j ∈ buildResumeTodo totalSegs persisted onDisk → onDisk' j = true) :
+    ∀ idx, idx < totalSegs → onDisk' idx = true := by
+  intro idx hlt
+  cases h : verifiedDone persisted onDisk idx with
+  | true =>
+    have hdisk : onDisk idx = true := by
+      unfold verifiedDone at h
+      cases hd : onDisk idx <;> simp [hd] at h
+      rfl
+    exact hpreserve idx hdisk
+  | false =>
+    exact hworkers idx (mem_buildResumeTodo.mpr ⟨hlt, h⟩)
+
 end TdmFormal.HlsPipeline

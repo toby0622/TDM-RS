@@ -18,8 +18,8 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Manager, State, WindowEvent};
 use tdm_core::{
     BucketState, DownloadPlan, ExtractContext, ExtractionResult, MediaSource, MediaStream,
-    MediaType, PlaylistEntry, ProgressSink, ProgressSnapshot, SniffedMediaItem, StreamProtocol,
-    TaskConfig, TaskId, TaskStatus,
+    MediaType, NmhResponse, PlaylistEntry, ProgressSink, ProgressSnapshot, SniffedMediaItem,
+    StreamProtocol, TaskConfig, TaskId, TaskStatus,
 };
 use tdm_engine::{DownloadEngine, FfmpegMuxer, TorrentEngine, fetch_remote_trackers};
 use tdm_extractor::{
@@ -1717,6 +1717,73 @@ fn init_logging() {
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 }
 
+async fn handle_ipc_inbound(state: &Arc<AppState>, msg: IpcInbound) {
+    match msg {
+        IpcInbound::EnqueueOne {
+            item,
+            auto_start,
+            reply,
+        } => {
+            if auto_start
+                && item.mime_type.as_deref() != Some("text/html")
+                && let Ok(real_id) = enqueue_direct_ipc_item(state, &item).await
+            {
+                let _ = reply.send(NmhResponse::Accepted {
+                    task_ids: vec![TaskId(real_id)],
+                    message: "已加入 TDM-RS 下載佇列".to_string(),
+                });
+                return;
+            }
+            if !auto_start {
+                state.show_main_window();
+            }
+            state.send_event(AppStreamEvent::SniffedItem { item, auto_start });
+            let _ = reply.send(NmhResponse::Accepted {
+                task_ids: Vec::new(),
+                message: "已送交 TDM-RS 解析".to_string(),
+            });
+        }
+        IpcInbound::EnqueueBatch {
+            items,
+            auto_start,
+            reply,
+        } => {
+            let total = items.len();
+            let mut task_ids = Vec::new();
+            let mut forwarded = 0usize;
+            let mut showed_window = false;
+
+            for item in items {
+                if auto_start
+                    && item.mime_type.as_deref() != Some("text/html")
+                    && let Ok(real_id) = enqueue_direct_ipc_item(state, &item).await
+                {
+                    task_ids.push(TaskId(real_id));
+                    continue;
+                }
+                if !auto_start && !showed_window {
+                    state.show_main_window();
+                    showed_window = true;
+                }
+                state.send_event(AppStreamEvent::SniffedItem { item, auto_start });
+                forwarded += 1;
+            }
+
+            let message = if forwarded == 0 {
+                format!("已直接加入 {} 個下載任務", task_ids.len())
+            } else if task_ids.is_empty() {
+                format!("已送交 {forwarded} 個串流項目解析")
+            } else {
+                format!(
+                    "已加入 {} 個下載任務，另有 {forwarded} 個項目送交解析（共 {total} 項）",
+                    task_ids.len()
+                )
+            };
+            let _ = reply.send(NmhResponse::Accepted { task_ids, message });
+        }
+    }
+}
+
 fn main() {
     init_logging();
 
@@ -1831,17 +1898,8 @@ fn main() {
             spawn_named_pipe_server(ipc_tx);
             let st_ipc = Arc::clone(&state_setup);
             tauri::async_runtime::spawn(async move {
-                while let Some(IpcInbound::Sniffed { item, auto_start }) = ipc_rx.recv().await {
-                    if auto_start
-                        && item.mime_type.as_deref() != Some("text/html")
-                        && enqueue_direct_ipc_item(&st_ipc, &item).await.is_ok()
-                    {
-                        continue;
-                    }
-                    if !auto_start {
-                        st_ipc.show_main_window();
-                    }
-                    st_ipc.send_event(AppStreamEvent::SniffedItem { item, auto_start });
+                while let Some(msg) = ipc_rx.recv().await {
+                    handle_ipc_inbound(&st_ipc, msg).await;
                 }
             });
 
